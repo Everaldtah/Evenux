@@ -1,0 +1,100 @@
+name: Build Evenux
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+env:
+  # Pinned iSH engine commit (known to build on macos-26 / Xcode 26)
+  ISH_REF: 997642f3787cc63e65f7134b7bb0362c74bff8e0
+  BUNDLE_ID: com.everaldtah.evenux
+
+jobs:
+  build-ipa:
+    name: Build Evenux.ipa (unsigned)
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone iSH engine (pinned)
+        run: |
+          git clone https://github.com/ish-app/ish.git ish
+          cd ish
+          git checkout "$ISH_REF"
+          git submodule update --init --recursive
+
+      - name: Install build dependencies
+        run: brew install llvm lld ninja libarchive meson
+
+      - name: Build (unsigned, arm64)
+        run: |
+          cd ish
+          xcodebuild -project iSH.xcodeproj -scheme iSH -arch arm64 -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath ../DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            ROOT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            | tee ../xcodebuild.log | grep -E '^(===|\*\*|error|warning: ld)' || true
+          test -d ../DerivedData/Build/Products/Release-iphoneos/iSH.app
+
+      - name: Rebrand as Evenux and package IPA
+        run: |
+          APP="DerivedData/Build/Products/Release-iphoneos/iSH.app"
+          PB=/usr/libexec/PlistBuddy
+          $PB -c "Set :CFBundleDisplayName Evenux" "$APP/Info.plist" \
+            || $PB -c "Add :CFBundleDisplayName string Evenux" "$APP/Info.plist"
+          $PB -c "Set :CFBundleName Evenux" "$APP/Info.plist" || true
+          mkdir Payload
+          cp -R "$APP" "Payload/Evenux.app"
+          zip -qry Evenux.ipa Payload
+          ls -lh Evenux.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Evenux-ipa
+          path: Evenux.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+
+  debian-rootfs:
+    name: Build Debian 12 i386 rootfs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Export rootfs from Docker image
+        run: |
+          docker create --platform linux/386 --name rootfs i386/debian:bookworm
+          docker export rootfs | gzip -9 > evenux-debian12-i386-rootfs.tar.gz
+          ls -lh evenux-debian12-i386-rootfs.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian-rootfs
+          path: evenux-debian12-i386-rootfs.tar.gz
+
+  release:
+    name: Publish "latest" release
+    needs: [build-ipa, debian-rootfs]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create latest --title "Evenux (latest build)" \
+            --notes "Unsigned IPA + Debian 12 i386 rootfs. Install with SideStore/AltStore; see README." \
+            || true
+          gh release upload latest Evenux.ipa evenux-debian12-i386-rootfs.tar.gz --clobber
